@@ -19,6 +19,11 @@ group            e.g. "Lithography" -- id is a slug of the name, used in board U
         └── task title, priority, due, notifyAt, createdAt, completed, notes
 ```
 
+Every group has a project named MISC, where a task lands when its group is
+picked without choosing a project. The server adds one (first in the group)
+to any group without it, the first time the tree is read and whenever a group
+is created.
+
 Priority is one of `urgent`, `high`, or `low`. A task is done when `completed`
 holds an ISO timestamp, and open when it is `null`. `due` and `notifyAt` are an
 ISO timestamp, or a bare local date `YYYY-MM-DD` when no time of day was

@@ -19,13 +19,15 @@
 		return null;
 	}
 
-	// A new task starts in Org > MISC, the catch-all, when that exists;
-	// otherwise in the first project of the first group.
+	// Every group has a MISC project (the server adds one), and that is where
+	// a task lands unless another project is picked. A new task starts in
+	// Org > MISC, or the first group's MISC if there is no Org.
+	const named = (list, name) => list.find((x) => x.name.trim().toLowerCase() === name);
+	const miscOf = (g) => (g ? (named(g.projects, 'misc') ?? g.projects[0]) : null);
+
 	function defaultPlace() {
-		const named = (list, name) => list.find((x) => x.name.trim().toLowerCase() === name);
 		const g = named(appState.groups, 'org') ?? appState.groups[0];
-		const p = (g && named(g.projects, 'misc')) ?? g?.projects[0];
-		return { groupId: g?.id ?? '', projectId: p?.id ?? '' };
+		return { groupId: g?.id ?? '', projectId: miscOf(g)?.id ?? '' };
 	}
 
 	const origin = task ? locate(task.id) : defaultPlace();
@@ -44,13 +46,13 @@
 
 	const projects = $derived(appState.groups.find((g) => g.id === groupId)?.projects ?? []);
 
-	// Picking a group selects its first project rather than leaving a stale one
+	// Picking a group selects its MISC project rather than leaving a stale one
 	// from the previous group. Deliberately not an $effect, which would also run
 	// while an edit is initialising and throw away the task's own project.
 	function selectGroup(id) {
 		if (groupId === id) return;
 		groupId = id;
-		projectId = appState.groups.find((g) => g.id === id)?.projects[0]?.id ?? '';
+		projectId = miscOf(appState.groups.find((g) => g.id === id))?.id ?? '';
 	}
 
 	function findLive(taskId) {

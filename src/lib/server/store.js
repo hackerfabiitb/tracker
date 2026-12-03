@@ -69,6 +69,18 @@ function findProject(data, projectId) {
 	return null;
 }
 
+// Every group has a MISC project, where a task lands when the group is picked
+// without a project. Missing ones are added first in the group, so the
+// default is also the first column of its board.
+function hasMisc(group) {
+	return group.projects.some((p) => p.name.trim().toLowerCase() === 'misc');
+}
+function ensureMisc(group) {
+	if (hasMisc(group)) return false;
+	group.projects.unshift({ id: crypto.randomUUID(), name: 'MISC', tasks: [] });
+	return true;
+}
+
 function slugify(name) {
 	return name.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '');
 }
@@ -96,7 +108,19 @@ function validTree(groups) {
 }
 
 export const store = {
-	get: async () => (await read()).data,
+	// Groups made before the MISC rule get theirs the first time anyone loads
+	// the tree after it; every later read finds nothing to add and writes nothing.
+	async get() {
+		const { data } = await read();
+		if (data.groups.every(hasMisc)) return data;
+		let fixed = data;
+		await mutate((d) => {
+			for (const g of d.groups) ensureMisc(g);
+			fixed = d;
+			return true;
+		});
+		return fixed;
+	},
 	getSettings: () => SETTINGS,
 
 	/**
@@ -110,6 +134,7 @@ export const store = {
 		const result = await mutate((data) => {
 			if (JSON.stringify(data.groups) !== JSON.stringify(expected)) return false;
 			data.groups = groups;
+			for (const g of data.groups) ensureMisc(g);
 			return true;
 		});
 		return result ? 'ok' : 'conflict';
@@ -119,6 +144,7 @@ export const store = {
 	addGroup(name) {
 		return mutate((data) => {
 			const group = { id: uniqueGroupId(data, name), name, projects: [] };
+			ensureMisc(group);
 			data.groups.push(group);
 			return group;
 		});
