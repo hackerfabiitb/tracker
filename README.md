@@ -20,7 +20,10 @@ group            e.g. "Lithography" -- id is a slug of the name, used in board U
 ```
 
 Priority is one of `urgent`, `high`, or `low`. A task is done when `completed`
-holds an ISO timestamp, and open when it is `null`.
+holds an ISO timestamp, and open when it is `null`. `due` and `notifyAt` are an
+ISO timestamp, or a bare local date `YYYY-MM-DD` when no time of day was
+picked (`src/lib/datetime.js` reads both; a bare date is overdue once that day
+is over). A past-due date shows struck through in red.
 
 The whole tree is one JSON document in Redis under `tracker:data`, with a
 counter in `tracker:version`. Every write is a compare-and-set against that
@@ -32,8 +35,30 @@ at the same moment never overwrite each other. The loser retries on fresh data.
 The server loads the full tree in `src/routes/+layout.server.js` and hands it to
 the client, where `src/lib/data-store.svelte.js` holds it. Pages update that
 copy at once and send the change to the JSON API in the background, so the UI
-never waits on a round trip. The tree is reloaded whenever the tab comes back
-into view, which is how you see other people's changes.
+never waits on a round trip. The tree is reloaded every 5 minutes and whenever
+the tab comes back into view, which is how you see other people's changes; the
+reload waits while you are typing or have a popup open.
+
+## Using it
+
+- **Table** (`/`): every task, sortable, with a fuzzy search box (fzf-style:
+  letters in order, spaces between terms, best match first, matched letters
+  highlighted; `/` jumps to it). Click a row to edit it in a popup; clicking
+  outside the popup saves, Escape or Cancel discards. On phones the priority
+  becomes the row's colour and group and project share a column.
+- **Boards** (`/board/<group>`): a column per project and a row per priority.
+  Drag cards by their six-dot grip, and on desktop drag project columns by
+  theirs to reorder them. Due and notify dates are edited on the card.
+- **Add** (`/add`): the same form as the popup. Dates use the browser's
+  calendar and times an Android-style clock (hour, then minute, with AM/PM);
+  the time is optional.
+- **Undo**: Ctrl+Z undoes and Ctrl+Shift+Z or Ctrl+Y redoes any change (`src/lib/history.svelte.js`).
+  Each change keeps a copy of the tree; undo sends that copy to
+  `PUT /api/data` along with the tree it expects to replace, and the server
+  refuses (409) if anyone else has changed anything since, so one person's
+  undo never wipes out another's work. The tab then reloads and its undo
+  history starts over. A reload that brings in other people's changes clears
+  it too.
 
 ## Auth
 
@@ -106,6 +131,7 @@ Download one now and then. The Redis database is the only other copy.
 | `/add` | Quick-add form for a single task |
 | `/login`, `/logout` | Session |
 | `GET /api/data` | The whole tree |
+| `PUT /api/data` | Undo/redo: `{ groups, expected }`; 409 if the tree is no longer `expected` |
 | `GET /api/backup` | The whole tree as a file download |
 | `POST /api/groups`, `/api/projects`, `/api/tasks` | Create |
-| `PATCH`, `DELETE /api/{groups,projects,tasks}/[id]` | Update, delete |
+| `PATCH`, `DELETE /api/{groups,projects,tasks}/[id]` | Update, delete | (a group's `PATCH` also takes `projectOrder`, the board's column order)

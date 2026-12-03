@@ -84,9 +84,36 @@ function uniqueGroupId(data, name) {
 
 const SETTINGS = { notesMaxLines: 3 };
 
+function validTree(groups) {
+	if (!Array.isArray(groups)) return false;
+	return groups.every(
+		(g) =>
+			g &&
+			typeof g.id === 'string' &&
+			Array.isArray(g.projects) &&
+			g.projects.every((p) => p && typeof p.id === 'string' && Array.isArray(p.tasks))
+	);
+}
+
 export const store = {
 	get: async () => (await read()).data,
 	getSettings: () => SETTINGS,
+
+	/**
+	 * Undo and redo: put back a whole earlier tree, but only if the tree is
+	 * still exactly what the client last saw (`expected`). Anything else means
+	 * someone changed it meanwhile, and restoring would undo their work too.
+	 * Resolves to 'ok', 'invalid' or 'conflict'.
+	 */
+	async replace(groups, expected) {
+		if (!validTree(groups) || !validTree(expected)) return 'invalid';
+		const result = await mutate((data) => {
+			if (JSON.stringify(data.groups) !== JSON.stringify(expected)) return false;
+			data.groups = groups;
+			return true;
+		});
+		return result ? 'ok' : 'conflict';
+	},
 
 	// Groups
 	addGroup(name) {
@@ -101,6 +128,18 @@ export const store = {
 			const g = data.groups.find((g) => g.id === id);
 			if (!g) return null;
 			if (patch.name !== undefined) g.name = patch.name;
+			// Reordering the board: accepted only as a permutation of what is there.
+			if (Array.isArray(patch.projectOrder)) {
+				const byId = new Map(g.projects.map((p) => [p.id, p]));
+				const order = patch.projectOrder;
+				if (
+					order.length === byId.size &&
+					new Set(order).size === order.length &&
+					order.every((id) => byId.has(id))
+				) {
+					g.projects = order.map((id) => byId.get(id));
+				}
+			}
 			return g;
 		});
 	},

@@ -1,6 +1,9 @@
 <script>
+	import { base } from '$app/paths';
 	import { appState } from '$lib/data-store.svelte.js';
-	import { toLocalInput, fromLocalInput, formatTS } from '$lib/datetime.js';
+	import { formatTS } from '$lib/datetime.js';
+	import DateTimeField from '$lib/DateTimeField.svelte';
+	import { checkpoint } from '$lib/history.svelte.js';
 
 	// task === null creates a task, otherwise edits that one in place.
 	let { task = null, onDone = () => {}, onCancel = null } = $props();
@@ -16,18 +19,28 @@
 		return null;
 	}
 
-	const origin = task ? locate(task.id) : null;
-	const firstGroup = appState.groups[0];
+	// A new task starts in Org > MISC, the catch-all, when that exists;
+	// otherwise in the first project of the first group.
+	function defaultPlace() {
+		const named = (list, name) => list.find((x) => x.name.trim().toLowerCase() === name);
+		const g = named(appState.groups, 'org') ?? appState.groups[0];
+		const p = (g && named(g.projects, 'misc')) ?? g?.projects[0];
+		return { groupId: g?.id ?? '', projectId: p?.id ?? '' };
+	}
 
-	let groupId = $state(origin?.groupId ?? firstGroup?.id ?? '');
-	let projectId = $state(origin?.projectId ?? firstGroup?.projects[0]?.id ?? '');
+	const origin = task ? locate(task.id) : defaultPlace();
+
+	let groupId = $state(origin?.groupId ?? '');
+	let projectId = $state(origin?.projectId ?? '');
 	let title = $state(task?.title ?? '');
 	let notes = $state(task?.notes ?? '');
 	let priority = $state(task?.priority ?? 'urgent');
-	let due = $state(toLocalInput(task?.due));
-	let notifyAt = $state(toLocalInput(task?.notifyAt));
+	// In the stored form: ISO, a bare YYYY-MM-DD when no time was picked, or null.
+	let due = $state(task?.due ?? null);
+	let notifyAt = $state(task?.notifyAt ?? null);
 	let flash = $state('');
 	let saving = $state(false);
+	let form = $state(null);
 
 	const projects = $derived(appState.groups.find((g) => g.id === groupId)?.projects ?? []);
 
@@ -50,13 +63,31 @@
 		return null;
 	}
 
+	// Enter submits, as in a single-line input; Shift+Enter is a newline.
+	function onTitleKey(e) {
+		if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+			e.preventDefault();
+			form?.requestSubmit();
+		}
+	}
+
+	// Grow the one-row title textarea to fit its text.
+	function autosize(node, _value) {
+		const fit = () => {
+			node.style.height = 'auto';
+			node.style.height = node.scrollHeight + 2 + 'px';
+		};
+		fit();
+		return { update: fit };
+	}
+
 	function payload() {
 		return {
 			title: title.trim(),
 			priority,
 			notes,
-			due: fromLocalInput(due),
-			notifyAt: fromLocalInput(notifyAt)
+			due,
+			notifyAt
 		};
 	}
 
@@ -72,7 +103,7 @@
 	}
 
 	async function createTask() {
-		const res = await fetch('/api/tasks', {
+		const res = await fetch(`${base}/api/tasks`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ projectId, ...payload() })
@@ -82,21 +113,29 @@
 			return;
 		}
 		const created = await res.json();
+		checkpoint();
 		const target = projects.find((p) => p.id === projectId);
 		if (target) target.tasks.push(created);
 
 		// Keep group, project and priority so a run of related tasks stays quick.
 		title = '';
 		notes = '';
-		due = '';
-		notifyAt = '';
+		due = notifyAt = null;
 		flash = 'Added!';
 		setTimeout(() => (flash = ''), 1500);
 		onDone(created);
 	}
 
+	// What the task looked like when the editor opened, so closing it without
+	// a change sends nothing and leaves no empty step in the undo history.
+	const initial = editing ? JSON.stringify({ ...payload(), projectId }) : null;
+
 	async function saveTask() {
-		const res = await fetch(`/api/tasks/${task.id}`, {
+		if (JSON.stringify({ ...payload(), projectId }) === initial) {
+			onDone(task);
+			return;
+		}
+		const res = await fetch(`${base}/api/tasks/${task.id}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ ...payload(), projectId })
@@ -106,6 +145,7 @@
 			return;
 		}
 		const updated = await res.json();
+		checkpoint();
 
 		// Mirror the move locally so the board and table agree without a reload.
 		const live = findLive(task.id);
@@ -125,35 +165,39 @@
 {#if appState.groups.length === 0}
 	<p class="empty">No groups yet, create one from the nav first.</p>
 {:else}
-	<form onsubmit={submit}>
+	<form onsubmit={submit} bind:this={form}>
 		{#if flash}
 			<div class="flash">{flash}</div>
 		{/if}
 
-		<label class="field">
-			<span class="label">Task</span>
-			<!-- svelte-ignore a11y_autofocus -->
-			<input
-				class="input"
-				type="text"
-				bind:value={title}
-				placeholder="What needs doing?"
-				autofocus={!editing}
-				required
-			/>
-		</label>
+		<!-- A one-row textarea rather than an input: Chrome on Android puts its
+		     password/card/address bar above the keyboard for text inputs, never
+		     for textareas. A long title also wraps instead of scrolling. -->
+		<!-- svelte-ignore a11y_autofocus -->
+		<textarea
+			class="input title"
+			bind:value={title}
+			use:autosize={title}
+			rows="1"
+			placeholder="Task: what needs doing?"
+			aria-label="Task"
+			autocomplete="off"
+			enterkeyhint="done"
+			onkeydown={onTitleKey}
+			autofocus={!editing}
+			required
+		></textarea>
 
-		<label class="field">
-			<span class="label">Notes <span class="optional">(optional)</span></span>
-			<textarea
-				class="input notes"
-				bind:value={notes}
-				rows="3"
-				placeholder="Markdown: **bold**, *italic*, 1. list, [link](url)"
-			></textarea>
-		</label>
+		<textarea
+			class="input notes"
+			bind:value={notes}
+			use:autosize={notes}
+			rows="1"
+			placeholder="Notes: **bold**, *italic*, [link](url)"
+			aria-label="Notes (optional)"
+		></textarea>
 
-		<div class="field">
+		<div class="row">
 			<span class="label">Priority</span>
 			<div class="priority-row">
 				{#each ['urgent', 'high', 'low'] as p}
@@ -165,7 +209,7 @@
 			</div>
 		</div>
 
-		<div class="field">
+		<div class="row">
 			<span class="label">Group</span>
 			<div class="chips">
 				{#each appState.groups as g (g.id)}
@@ -179,7 +223,7 @@
 			</div>
 		</div>
 
-		<div class="field">
+		<div class="row">
 			<span class="label">Project</span>
 			{#if projects.length === 0}
 				<p class="hint">That group has no projects yet.</p>
@@ -197,29 +241,25 @@
 			{/if}
 		</div>
 
-		<label class="field">
-			<span class="label">Due <span class="optional">(optional)</span></span>
-			<input class="input" type="datetime-local" bind:value={due} />
-		</label>
+		<div class="row">
+			<span class="label">Due</span>
+			<DateTimeField bind:value={due} label="Due" />
+		</div>
 
-		<label class="field">
-			<span class="label">Notify at <span class="optional">(optional)</span></span>
-			<input class="input" type="datetime-local" bind:value={notifyAt} />
-		</label>
-
-		{#if editing && task.createdAt}
-			<div class="field">
-				<span class="label">Created</span>
-				<span class="readonly">{formatTS(task.createdAt)}</span>
-			</div>
-		{/if}
+		<div class="row">
+			<span class="label">Notify</span>
+			<DateTimeField bind:value={notifyAt} label="Notify" />
+		</div>
 
 		<div class="actions">
+			{#if editing && task.createdAt}
+				<span class="created">made {formatTS(task.createdAt)}</span>
+			{/if}
 			{#if onCancel}
 				<button class="cancel" type="button" onclick={onCancel}>Cancel</button>
 			{/if}
 			<button class="submit" type="submit" disabled={saving || !projectId}>
-				{editing ? 'Save changes' : 'Add task'}
+				{editing ? 'Save' : 'Add task'}
 			</button>
 		</div>
 	</form>
@@ -231,43 +271,46 @@
 		color: var(--muted);
 		font-size: 14px;
 		margin: 0;
+		padding-top: 6px;
 	}
 	.flash {
 		background: color-mix(in srgb, var(--c-done) 15%, transparent);
 		color: var(--c-done);
-		padding: 8px 12px;
+		padding: 6px 12px;
 		border-radius: 6px;
 		font-size: 14px;
 	}
+	/* Compact enough to fit a phone screen or the edit dialog without
+	   scrolling: labels sit beside their controls, not above them, and the
+	   two text fields carry theirs as placeholders. */
 	form {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: 8px;
 	}
-	.field {
+	.row {
 		display: flex;
-		flex-direction: column;
-		gap: 6px;
+		align-items: flex-start;
+		gap: 8px;
 	}
 	.label {
-		font-size: 12px;
+		flex: 0 0 58px;
+		padding-top: 5px;
+		font-size: 11px;
 		font-weight: 600;
 		text-transform: uppercase;
 		letter-spacing: 0.05em;
 		color: var(--muted);
 	}
-	.optional {
-		font-weight: 400;
-		text-transform: none;
-		letter-spacing: 0;
-	}
-	.readonly {
-		font-size: 14px;
-		color: var(--muted);
+	.row > :not(.label) {
+		flex: 1;
+		min-width: 0;
 	}
 	.input {
+		font: inherit;
 		font-size: 15px;
-		padding: 10px 12px;
+		line-height: 1.4;
+		padding: 6px 10px;
 		border: 1px solid var(--border);
 		border-radius: 6px;
 		background: var(--surface);
@@ -278,27 +321,36 @@
 	.input:focus {
 		border-color: var(--accent);
 	}
+	.input:disabled {
+		opacity: 0.4;
+	}
+	.title {
+		display: block;
+		resize: none;
+		overflow: hidden;
+	}
+	/* One line until there is more to show; it grows as notes are typed. */
 	.notes {
-		font-family: inherit;
-		line-height: 1.5;
-		resize: vertical;
-		min-height: 68px;
+		display: block;
+		resize: none;
+		overflow: hidden;
 	}
 
 	/* Group and project pickers: one tap, with no dropdown to open first. */
 	.chips {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 6px;
+		gap: 4px;
 	}
 	.chip {
-		padding: 7px 12px;
+		padding: 3px 10px;
 		border: 1px solid var(--border);
 		border-radius: 999px;
 		background: var(--surface);
 		color: var(--muted);
 		font: inherit;
 		font-size: 14px;
+		line-height: 1.4;
 		cursor: pointer;
 		white-space: nowrap;
 	}
@@ -314,14 +366,14 @@
 
 	.priority-row {
 		display: flex;
-		gap: 8px;
+		gap: 6px;
 	}
 	.priority-opt {
 		flex: 1;
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		padding: 9px 4px;
+		padding: 4px 4px;
 		border: 1px solid var(--border);
 		border-radius: 6px;
 		font-size: 13px;
@@ -350,14 +402,27 @@
 		background: var(--border);
 	}
 
+	/* Pinned to the bottom of the visible area, so a tall keyboard on a
+	   phone never hides the button however much of the form it covers. */
 	.actions {
+		position: sticky;
+		bottom: 0;
+		z-index: 1;
 		display: flex;
+		align-items: center;
+		justify-content: flex-end;
 		gap: 8px;
-		margin-top: 4px;
+		padding: 6px 0;
+		background: var(--bg);
+	}
+	.created {
+		margin-right: auto;
+		font-size: 12px;
+		color: var(--muted);
 	}
 	.submit {
 		flex: 1;
-		padding: 13px;
+		padding: 9px;
 		background: var(--accent);
 		color: white;
 		border: none;
@@ -374,7 +439,7 @@
 		opacity: 0.85;
 	}
 	.cancel {
-		padding: 13px 16px;
+		padding: 10px 16px;
 		background: none;
 		border: 1px solid var(--border);
 		border-radius: 6px;

@@ -12,68 +12,75 @@ export function fmtDate(d) {
 	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-/** overdue / today / tmrw while that reads better, else YYYY-MM-DD. */
+// A due or notify time is either a full ISO timestamp or, when no time of day
+// was given, a bare local date "YYYY-MM-DD". new Date() would read the bare
+// form as UTC midnight, so everything goes through toDate instead.
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+export function isDateOnly(value) {
+	return typeof value === 'string' && DATE_ONLY.test(value);
+}
+
+/** Local Date for either form; a bare date is that day's local midnight. */
+export function toDate(value) {
+	if (isDateOnly(value)) {
+		const [y, m, d] = value.split('-').map(Number);
+		return new Date(y, m - 1, d);
+	}
+	return new Date(value);
+}
+
+/** Milliseconds for sorting and overdue checks. A bare date lasts all day. */
+export function dueTime(value) {
+	if (!value) return Infinity;
+	const d = toDate(value);
+	if (isDateOnly(value)) d.setHours(23, 59, 59, 999);
+	return d.getTime();
+}
+
+export function isOverdue(value) {
+	return !!value && dueTime(value) < Date.now();
+}
+
+/** today / tmrw while that reads better, else YYYY-MM-DD; time only if set. */
 export function formatDue(due) {
 	if (!due) return '';
-	const d = new Date(due);
+	const d = toDate(due);
+	const t = isDateOnly(due) ? '' : ` ${fmtTime(d)}`;
+	if (isOverdue(due)) return `${fmtDate(d)}${t}`;
 	const now = new Date();
 	now.setHours(0, 0, 0, 0);
 	const diff = d.getTime() - now.getTime();
-	const t = fmtTime(d);
-	if (diff < 0) return `overdue ${t}`;
-	if (diff < 86400000) return `today ${t}`;
-	if (diff < 172800000) return `tmrw ${t}`;
-	return `${fmtDate(d)} ${t}`;
+	if (diff >= 0 && diff < 86400000) return `today${t}`;
+	if (diff >= 0 && diff < 172800000) return `tmrw${t}`;
+	return `${fmtDate(d)}${t}`;
 }
 
 export function formatTS(iso) {
 	if (!iso) return '';
+	if (isDateOnly(iso)) return iso;
 	const d = new Date(iso);
 	return `${fmtDate(d)} ${fmtTime(d)}`;
 }
 
-/**
- * ISO string -> the value an <input type="datetime-local"> expects, which is
- * local time with no zone suffix. Going through toISOString() here would shift
- * the displayed time by the UTC offset.
- */
-export function toLocalInput(iso) {
-	if (!iso) return '';
-	const d = new Date(iso);
-	if (Number.isNaN(d.getTime())) return '';
-	return `${fmtDate(d)}T${fmtTime(d)}`;
+/** The date half, for an <input type="date">. */
+export function toDateInput(value) {
+	if (!value) return '';
+	const d = toDate(value);
+	return Number.isNaN(d.getTime()) ? '' : fmtDate(d);
 }
 
-/**
- * Parse what formatTS renders, so a field can both display and accept
- * YYYY-MM-DD HH:MM. A native datetime input cannot be forced to that format,
- * it follows the browser locale, so the board uses text fields and this.
- *
- * Returns an ISO string, null for empty, or undefined when it cannot parse,
- * which the caller treats as "reject and put the old value back".
- */
-export function fromDisplay(value) {
-	const v = (value ?? '').trim();
-	if (!v) return null;
-
-	const m = v.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2}))?$/);
-	if (!m) return undefined;
-
-	const [, y, mo, d, h = '0', mi = '0'] = m;
-	const dt = new Date(+y, +mo - 1, +d, +h, +mi);
-	if (Number.isNaN(dt.getTime())) return undefined;
-
-	// Date rolls impossible values over: 2026-02-31 becomes 3 March. Compare the
-	// parts back so that is rejected rather than silently shifted.
-	if (dt.getFullYear() !== +y || dt.getMonth() !== +mo - 1 || dt.getDate() !== +d) return undefined;
-	if (+h > 23 || +mi > 59) return undefined;
-
-	return dt.toISOString();
+/** The time half, for an <input type="time">; empty for a bare date. */
+export function toTimeInput(value) {
+	if (!value || isDateOnly(value)) return '';
+	const d = toDate(value);
+	return Number.isNaN(d.getTime()) ? '' : fmtTime(d);
 }
 
-/** The inverse: a datetime-local value back to an ISO string, or null. */
-export function fromLocalInput(value) {
-	if (!value) return null;
-	const d = new Date(value);
-	return Number.isNaN(d.getTime()) ? null : d.toISOString();
+/** A date input and an optional time input back to the stored form. */
+export function fromDateTimeInputs(date, time) {
+	if (!date || !DATE_ONLY.test(date)) return null;
+	if (!time) return date;
+	const d = new Date(`${date}T${time}`);
+	return Number.isNaN(d.getTime()) ? date : d.toISOString();
 }

@@ -104,3 +104,19 @@ nav .nav-input {
 	background: var(--bg);
 	color: var(--text);
 }
+
+/* Undo/redo confirmation, bottom centre. */
+.toast {
+	position: fixed;
+	bottom: 20px;
+	left: 50%;
+	transform: translateX(-50%);
+	z-index: 100;
+	padding: 8px 16px;
+	border-radius: 6px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	color: var(--text);
+	font-size: 14px;
+	pointer-events: none;
+}

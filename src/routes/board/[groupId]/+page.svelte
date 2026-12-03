@@ -1,7 +1,10 @@
 <script>
+  import { base } from '$app/paths';
   import { page } from '$app/state';
   import { appState } from '$lib/data-store.svelte.js';
-  import { formatTS, fromDisplay } from '$lib/datetime.js';
+  import { formatTS } from '$lib/datetime.js';
+  import DateTimeField from '$lib/DateTimeField.svelte';
+  import { checkpoint } from '$lib/history.svelte.js';
 
   const PRIORITIES = ["urgent", "high", "low"];
 
@@ -69,8 +72,9 @@
     }
     if (newVal === titleFocusVal) return;
     const task = findTaskInGroup(taskId);
+    checkpoint();
     if (task) task.title = newVal;
-    fetch(`/api/tasks/${taskId}`, {
+    fetch(`${base}/api/tasks/${taskId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title: newVal }),
@@ -120,9 +124,10 @@
   function saveNotes(taskId) {
     if (editingNotes !== taskId) return;
     const task = findTaskInGroup(taskId);
+    if (task && (task.notes ?? "") !== notesDraft) checkpoint();
     if (task) task.notes = notesDraft;
     editingNotes = null;
-    fetch(`/api/tasks/${taskId}`, {
+    fetch(`${base}/api/tasks/${taskId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ notes: notesDraft }),
@@ -146,8 +151,9 @@
   }
 
   function toggleComplete(task) {
+    checkpoint();
     task.completed = task.completed ? null : new Date().toISOString();
-    fetch(`/api/tasks/${task.id}`, {
+    fetch(`${base}/api/tasks/${task.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ completed: task.completed }),
@@ -156,6 +162,7 @@
 
   function deleteTask(id) {
     if (!group) return;
+    checkpoint();
     for (const p of group.projects) {
       const idx = p.tasks.findIndex((t) => t.id === id);
       if (idx !== -1) {
@@ -163,21 +170,25 @@
         break;
       }
     }
-    fetch(`/api/tasks/${id}`, { method: "DELETE" });
+    fetch(`${base}/api/tasks/${id}`, { method: "DELETE" });
   }
 
+  // Enter and clicking away both land here; Enter's submit is followed by
+  // a blur, so the title is taken before awaiting to avoid adding it twice.
   async function submitTask(projectId, priority) {
     const title = newTitle.trim();
+    newTitle = "";
     if (!title) {
       addingIn = null;
       return;
     }
-    const res = await fetch("/api/tasks", {
+    const res = await fetch(`${base}/api/tasks`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ projectId, title, priority }),
     });
     const newTask = await res.json();
+    checkpoint();
     const p = group?.projects.find((p) => p.id === projectId);
     if (p) p.tasks.push(newTask);
     newTitle = "";
@@ -198,52 +209,27 @@
       addingProject = false;
       return;
     }
-    const res = await fetch("/api/projects", {
+    const res = await fetch(`${base}/api/projects`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ groupId: group.id, name }),
     });
     const newProject = await res.json();
+    checkpoint();
     group.projects.push(newProject);
     newProjectName = "";
     addingProject = false;
   }
 
-  // due and notifyAt are editable straight from the card; createdAt is not.
-  // These are text fields, not datetime inputs, because a native picker renders
-  // in the browser's locale and cannot be pinned to YYYY-MM-DD.
-  let metaFocusVal = "";
-
-  function onMetaFocus(e) {
-    metaFocusVal = e.currentTarget.value;
-  }
-
-  function onMetaKey(e) {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      e.currentTarget.blur();
-    }
-    if (e.key === "Escape") {
-      e.currentTarget.value = metaFocusVal;
-      e.currentTarget.blur();
-    }
-  }
-
-  function saveDateField(e, task, field) {
-    const el = e.currentTarget;
-    if (el.value === metaFocusVal) return;
-
-    const iso = fromDisplay(el.value);
-    if (iso === undefined) {
-      el.value = metaFocusVal; // unparseable, keep what was there
-      return;
-    }
-    task[field] = iso;
-    el.value = formatTS(iso); // normalise "2026-9-7" to the canonical form
-    fetch(`/api/tasks/${task.id}`, {
+  // due and notifyAt are editable straight from the card, with the same
+  // calendar and clock as the task form; createdAt is not.
+  function saveDate(task, field, value) {
+    checkpoint();
+    task[field] = value;
+    fetch(`${base}/api/tasks/${task.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ [field]: iso }),
+      body: JSON.stringify({ [field]: value }),
     });
   }
 
@@ -275,8 +261,9 @@
     if (name === nameFocusVal) return;
 
     const project = group?.projects.find((p) => p.id === projectId);
+    checkpoint();
     if (project) project.name = name;
-    fetch(`/api/projects/${projectId}`, {
+    fetch(`${base}/api/projects/${projectId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
@@ -284,11 +271,68 @@
   }
 
   // ── Dragging a card to another project or priority ──────────
+  const TASK_TYPE = "application/x-tracker-task";
+  const PROJECT_TYPE = "application/x-tracker-project";
   let dropKey = $state(null);
+
+  // ── Dragging a project column to reorder the board ──────────
+  let draggingProject = null;
+  let projectDrop = $state(null); // { id, after } while hovering a header
+
+  function onProjectDragStart(e, projectId) {
+    draggingProject = projectId;
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData(PROJECT_TYPE, projectId);
+    const head = e.currentTarget.closest(".col-head");
+    if (head) e.dataTransfer.setDragImage(head, 12, 12);
+  }
+
+  function onProjectDragOver(e, projectId) {
+    if (!e.dataTransfer.types.includes(PROJECT_TYPE)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    const r = e.currentTarget.getBoundingClientRect();
+    projectDrop = { id: projectId, after: e.clientX > r.left + r.width / 2 };
+  }
+
+  function onProjectDragLeave(e) {
+    if (!e.currentTarget.contains(e.relatedTarget)) projectDrop = null;
+  }
+
+  function onProjectDragEnd() {
+    draggingProject = null;
+    projectDrop = null;
+  }
+
+  function onProjectDrop(e) {
+    e.preventDefault();
+    const target = projectDrop;
+    const movedId = e.dataTransfer.getData(PROJECT_TYPE) || draggingProject;
+    onProjectDragEnd();
+    if (!group || !target || !movedId || movedId === target.id) return;
+
+    const list = group.projects;
+    const from = list.findIndex((p) => p.id === movedId);
+    if (from === -1) return;
+    const ids = list.map((p) => p.id).filter((id) => id !== movedId);
+    let to = ids.indexOf(target.id) + (target.after ? 1 : 0);
+    ids.splice(to, 0, movedId);
+    if (ids.every((id, i) => id === list[i].id)) return;
+
+    checkpoint();
+    const byId = new Map(list.map((p) => [p.id, p]));
+    group.projects = ids.map((id) => byId.get(id));
+    fetch(`${base}/api/groups/${group.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ projectOrder: ids }),
+    });
+  }
 
   function onDragStart(e, taskId) {
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", taskId);
+    e.dataTransfer.setData(TASK_TYPE, taskId);
     // Drag the whole card, not the little grip that started it.
     const card = e.currentTarget.closest(".task-card");
     if (card) e.dataTransfer.setDragImage(card, 12, 12);
@@ -299,6 +343,7 @@
   }
 
   function onDragOver(e, projectId, priority) {
+    if (!e.dataTransfer.types.includes(TASK_TYPE)) return;
     e.preventDefault(); // without this the cell refuses the drop
     e.dataTransfer.dropEffect = "move";
     dropKey = `${projectId}-${priority}`;
@@ -312,7 +357,7 @@
   function onDrop(e, projectId, priority) {
     e.preventDefault();
     dropKey = null;
-    const taskId = e.dataTransfer.getData("text/plain");
+    const taskId = e.dataTransfer.getData(TASK_TYPE);
     if (taskId) moveTask(taskId, projectId, priority);
   }
 
@@ -332,13 +377,14 @@
     const task = from.project.tasks[from.idx];
     if (from.project.id === projectId && task.priority === priority) return;
 
+    checkpoint();
     task.priority = priority;
     if (from.project.id !== projectId) {
       from.project.tasks.splice(from.idx, 1);
       group.projects.find((p) => p.id === projectId)?.tasks.push(task);
     }
 
-    fetch(`/api/tasks/${taskId}`, {
+    fetch(`${base}/api/tasks/${taskId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ priority, projectId }),
@@ -358,7 +404,34 @@
     <div class="brow header-row">
       <div class="row-label"></div>
       {#each group.projects as project (project.id)}
-        <div class="col-head">
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="col-head"
+          class:drop-before={projectDrop?.id === project.id && !projectDrop.after}
+          class:drop-after={projectDrop?.id === project.id && projectDrop.after}
+          ondragover={(e) => onProjectDragOver(e, project.id)}
+          ondragleave={onProjectDragLeave}
+          ondrop={onProjectDrop}
+        >
+          <span
+            class="task-grip project-grip"
+            role="button"
+            tabindex="-1"
+            aria-label="Drag to reorder projects"
+            title="Drag to reorder projects"
+            draggable="true"
+            ondragstart={(e) => onProjectDragStart(e, project.id)}
+            ondragend={onProjectDragEnd}
+          >
+            <svg viewBox="0 0 10 14" width="10" height="14" aria-hidden="true">
+              <circle cx="2.5" cy="2.5" r="1.3" />
+              <circle cx="7.5" cy="2.5" r="1.3" />
+              <circle cx="2.5" cy="7" r="1.3" />
+              <circle cx="7.5" cy="7" r="1.3" />
+              <circle cx="2.5" cy="11.5" r="1.3" />
+              <circle cx="7.5" cy="11.5" r="1.3" />
+            </svg>
+          </span>
           <input
             class="col-head-input"
             value={project.name}
@@ -424,8 +497,12 @@
                   class="add-input"
                   bind:value={newTitle}
                   placeholder="Task title…"
+                  onblur={() => submitTask(project.id, priority)}
                   onkeydown={(e) => {
-                    if (e.key === "Escape") addingIn = null;
+                    if (e.key === "Escape") {
+                      newTitle = "";
+                      addingIn = null;
+                    }
                   }}
                   autofocus
                 />
@@ -518,33 +595,25 @@
                 {/if}
 
                 <div class="task-meta">
-                  <label class="meta-row">
+                  <div class="meta-row">
                     <span class="meta-key">due</span>
-                    <input
-                      class="meta-input"
-                      class:overdue={task.due && new Date(task.due) < new Date()}
-                      type="text"
-                      inputmode="numeric"
-                      placeholder="YYYY-MM-DD HH:MM"
-                      value={formatTS(task.due)}
-                      onfocus={onMetaFocus}
-                      onblur={(e) => saveDateField(e, task, "due")}
-                      onkeydown={onMetaKey}
+                    <DateTimeField
+                      value={task.due}
+                      compact
+                      strikeOverdue
+                      label="Due"
+                      onchange={(v) => saveDate(task, "due", v)}
                     />
-                  </label>
-                  <label class="meta-row">
+                  </div>
+                  <div class="meta-row">
                     <span class="meta-key">notify</span>
-                    <input
-                      class="meta-input"
-                      type="text"
-                      inputmode="numeric"
-                      placeholder="YYYY-MM-DD HH:MM"
-                      value={formatTS(task.notifyAt)}
-                      onfocus={onMetaFocus}
-                      onblur={(e) => saveDateField(e, task, "notifyAt")}
-                      onkeydown={onMetaKey}
+                    <DateTimeField
+                      value={task.notifyAt}
+                      compact
+                      label="Notify"
+                      onchange={(v) => saveDate(task, "notifyAt", v)}
                     />
-                  </label>
+                  </div>
                   <div class="meta-row">
                     <span class="meta-key">made</span>
                     <span class="meta-static">{formatTS(task.createdAt)}</span>
@@ -639,6 +708,23 @@
     font-size: 14px;
     display: flex;
     align-items: center;
+    gap: 6px;
+  }
+  /* Where a dragged project column would land. */
+  .col-head.drop-before {
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .col-head.drop-after {
+    box-shadow: inset -3px 0 0 var(--accent);
+  }
+  .col-head:hover .project-grip {
+    visibility: visible;
+  }
+  /* Desktop only: there is no drag and drop on touch screens. */
+  @media (hover: none) {
+    .task-grip.project-grip {
+      display: none;
+    }
   }
   /* Reads as the heading it replaces until it is clicked into. */
   .col-head-input {
@@ -837,30 +923,6 @@
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-  }
-  /* Reads as text until hovered, so three date rows per card stay quiet. */
-  .meta-input {
-    flex: 1;
-    min-width: 0;
-    background: none;
-    border: 1px solid transparent;
-    border-radius: 3px;
-    color: var(--muted);
-    font: inherit;
-    padding: 1px 2px;
-    cursor: pointer;
-  }
-  .meta-input:hover {
-    border-color: var(--border);
-    color: var(--text);
-  }
-  .meta-input:focus {
-    border-color: var(--accent);
-    color: var(--text);
-    outline: none;
-  }
-  .meta-input.overdue {
-    color: var(--c-urgent);
   }
   .meta-static {
     flex: 1;

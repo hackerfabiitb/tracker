@@ -1,13 +1,18 @@
 <script>
+	import { base } from '$app/paths';
 	import { appState } from '$lib/data-store.svelte.js';
-	import { formatDue, formatTS } from '$lib/datetime.js';
+	import { formatDue, formatTS, dueTime, isOverdue } from '$lib/datetime.js';
+	import { checkpoint } from '$lib/history.svelte.js';
 	import TaskForm from '$lib/TaskForm.svelte';
+	import { fuzzyMatch, segments } from '$lib/fuzzy.js';
 
 	let sortCol = $state('priority');
 	let sortDir = $state(1);
 	let hideDone = $state(false);
 	let editingTask = $state(null);
 	let dialog = $state(null);
+	let query = $state('');
+	let searchEl = $state(null);
 
 	const PRIORITY_ORDER = { urgent: 0, high: 1, low: 2 };
 
@@ -28,6 +33,14 @@
 		return tasks;
 	});
 
+	// Undated tasks sort last via Infinity. Subtracting would give NaN when both
+	// are undated, which leaves the order of those rows undefined.
+	const timeOf = dueTime;
+
+	function byTime(a, b) {
+		return a === b ? 0 : a < b ? -1 : 1;
+	}
+
 	let sorted = $derived.by(() => {
 		let tasks = hideDone ? allTasks.filter((t) => !t.completed) : [...allTasks];
 		tasks.sort((a, b) => {
@@ -36,21 +49,48 @@
 			else if (sortCol === 'priority') cmp = priorityRank(a) - priorityRank(b);
 			else if (sortCol === 'project') cmp = a.projectName.localeCompare(b.projectName);
 			else if (sortCol === 'group') cmp = a.groupName.localeCompare(b.groupName);
-			else if (sortCol === 'due') {
-				const da = a.due ? new Date(a.due).getTime() : Infinity;
-				const db = b.due ? new Date(b.due).getTime() : Infinity;
-				cmp = da - db;
-			} else if (sortCol === 'notifyAt') {
-				const da = a.notifyAt ? new Date(a.notifyAt).getTime() : Infinity;
-				const db = b.notifyAt ? new Date(b.notifyAt).getTime() : Infinity;
-				cmp = da - db;
-			} else if (sortCol === 'createdAt') {
-				cmp = new Date(a.createdAt ?? 0).getTime() - new Date(b.createdAt ?? 0).getTime();
-			}
-			return cmp * sortDir;
+			else if (sortCol === 'due') cmp = byTime(timeOf(a.due), timeOf(b.due));
+			else if (sortCol === 'notifyAt') cmp = byTime(timeOf(a.notifyAt), timeOf(b.notifyAt));
+			else if (sortCol === 'createdAt')
+				cmp = byTime(new Date(a.createdAt ?? 0).getTime(), new Date(b.createdAt ?? 0).getTime());
+
+			if (cmp !== 0) return cmp * sortDir;
+
+			// Rows tied on the chosen column fall back to the nearest deadline
+			// first, undated last. Deliberately not multiplied by sortDir:
+			// reversing the priority order should not also start listing the
+			// furthest-off deadlines first.
+			return sortCol === 'due' ? 0 : byTime(timeOf(a.due), timeOf(b.due));
 		});
 		return tasks;
 	});
+
+	// With a search typed, rows are filtered to the ones that match and listed
+	// best match first; ties keep the column sort. hits says which characters
+	// of the title, group and project matched, for highlighting.
+	const shown = $derived.by(() => {
+		if (!query.trim()) return sorted.map((task) => ({ task, hits: {} }));
+		const rows = [];
+		for (const task of sorted) {
+			const m = fuzzyMatch(query, [
+				['title', task.title, 1],
+				['group', task.groupName, 0.8],
+				['project', task.projectName, 0.8]
+			]);
+			if (m) rows.push({ task, hits: m.hits, score: m.score });
+		}
+		return rows.sort((a, b) => b.score - a.score); // stable, so ties keep order
+	});
+
+	// "/" jumps to the search from anywhere on the page, as in many tools.
+	function onKey(e) {
+		if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+		const t = e.target;
+		if (t instanceof HTMLElement && (t.isContentEditable || t.closest('input, textarea, select'))) return;
+		if (document.querySelector('dialog[open]')) return;
+		e.preventDefault();
+		searchEl?.focus();
+	}
 
 	function setSort(col) {
 		if (sortCol === col) sortDir = -sortDir;
@@ -75,8 +115,9 @@
 	function toggleComplete(task) {
 		const t = findTaskInState(task.id);
 		if (!t) return;
+		checkpoint();
 		t.completed = t.completed ? null : new Date().toISOString();
-		fetch(`/api/tasks/${t.id}`, {
+		fetch(`${base}/api/tasks/${t.id}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ completed: t.completed })
@@ -88,8 +129,9 @@
 			for (const p of g.projects) {
 				const idx = p.tasks.findIndex((t) => t.id === id);
 				if (idx !== -1) {
+					checkpoint();
 					p.tasks.splice(idx, 1);
-					fetch(`/api/tasks/${id}`, { method: 'DELETE' });
+					fetch(`${base}/api/tasks/${id}`, { method: 'DELETE' });
 					return;
 				}
 			}
@@ -125,10 +167,18 @@
 
 	// A native dialog does not close on a backdrop click; the target is the
 	// dialog itself only when the click misses the content inside it.
+	// Clicking away saves, like the Save button; Escape and Cancel discard.
 	function onDialogClick(e) {
-		if (e.target === dialog) closeEdit();
+		if (e.target !== dialog) return;
+		const form = dialog.querySelector('form');
+		if (form && form.checkValidity()) form.requestSubmit();
+		else closeEdit();
 	}
 </script>
+
+<svelte:window onkeydown={onKey} />
+
+{#snippet hl(text, set)}{#each segments(text, set) as [t, hit]}{#if hit}<mark>{t}</mark>{:else}{t}{/if}{/each}{/snippet}
 
 <main>
 	<div class="toolbar">
@@ -139,8 +189,25 @@
 		</label>
 	</div>
 
-	{#if sorted.length === 0}
-		<p class="empty">No tasks.</p>
+	<input
+		class="search"
+		type="search"
+		bind:this={searchEl}
+		bind:value={query}
+		placeholder="Search tasks (fuzzy, like fzf). Press / to focus"
+		aria-label="Search tasks"
+		autocomplete="off"
+		spellcheck="false"
+		onkeydown={(e) => {
+			if (e.key === 'Escape') {
+				query = '';
+				e.currentTarget.blur();
+			}
+		}}
+	/>
+
+	{#if shown.length === 0}
+		<p class="empty">{query.trim() ? 'No matches.' : 'No tasks.'}</p>
 	{:else}
 		<div class="table-wrap">
 		<table>
@@ -151,7 +218,9 @@
 						><span class="th-full">Priority</span><span class="th-short">Pri</span>{arrow('priority')}</th
 					>
 					<th class="col-due sortable" onclick={() => setSort('due')}>Due{arrow('due')}</th>
-					<th class="col-group sortable" onclick={() => setSort('group')}>Group{arrow('group')}</th>
+					<th class="col-group sortable" onclick={() => setSort('group')}
+						><span class="th-full">Group</span><span class="th-short">Grp/Proj</span>{arrow('group')}</th
+					>
 					<th class="col-project sortable" onclick={() => setSort('project')}>Project{arrow('project')}</th>
 					<th class="col-title sortable" onclick={() => setSort('title')}>Title{arrow('title')}</th>
 					<th class="col-ts sortable" onclick={() => setSort('notifyAt')}>Notify{arrow('notifyAt')}</th>
@@ -161,10 +230,11 @@
 				</tr>
 			</thead>
 			<tbody>
-				{#each sorted as task (task.id)}
+				{#each shown as { task, hits } (task.id)}
 					<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
 					<tr
 						class:done={!!task.completed}
+						class="pri-{task.completed ? 'done' : task.priority}"
 						tabindex="0"
 						onclick={(e) => onRowClick(e, task.id)}
 						onkeydown={(e) => onRowKey(e, task.id)}
@@ -185,13 +255,21 @@
 						</td>
 						<td
 							class="col-due"
-							class:overdue={task.due && !task.completed && new Date(task.due) < new Date()}
-						>{formatDue(task.due)}</td>
-						<td class="col-group">{task.groupName}</td>
-						<td class="col-project">
-							<a href="/board/{task.groupId}">{task.projectName}</a>
+							class:overdue={!task.completed && isOverdue(task.due)}
+						><!-- Date and time each stay whole if a narrow cell wraps them. -->{#each formatDue(task.due).split(' ') as part, i}{i ? ' ' : ''}<span
+									class="nowrap">{part}</span
+								>{/each}</td>
+						<td class="col-group">
+							{@render hl(task.groupName, hits.group)}
+							<!-- Phones fold the project column in under the group. -->
+							<a class="group-project" href="{base}/board/{task.groupId}"
+								>{@render hl(task.projectName, hits.project)}</a
+							>
 						</td>
-						<td class="col-title">{task.title}</td>
+						<td class="col-project">
+							<a href="{base}/board/{task.groupId}">{@render hl(task.projectName, hits.project)}</a>
+						</td>
+						<td class="col-title">{@render hl(task.title, hits.title)}</td>
 						<td class="col-ts">{formatTS(task.notifyAt)}</td>
 						<td class="col-ts">{formatTS(task.completed)}</td>
 						<td class="col-ts">{formatTS(task.createdAt)}</td>
@@ -234,6 +312,28 @@
 	.page-title {
 		font-size: 18px;
 		font-weight: 600;
+	}
+	.search {
+		display: block;
+		width: 100%;
+		max-width: 520px;
+		margin-bottom: 10px;
+		font: inherit;
+		font-size: 14px;
+		padding: 7px 10px;
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		background: var(--surface);
+		color: var(--text);
+		outline: none;
+	}
+	.search:focus {
+		border-color: var(--accent);
+	}
+	mark {
+		background: color-mix(in srgb, var(--accent) 35%, transparent);
+		color: inherit;
+		border-radius: 2px;
 	}
 	.hide-done {
 		font-size: 13px;
@@ -328,8 +428,13 @@
 	.col-ts {
 		font-size: 12px;
 	}
+	.nowrap {
+		white-space: nowrap;
+	}
+	/* Past due: the date itself, struck through, rather than a word for it. */
 	.col-due.overdue {
 		color: var(--c-urgent);
+		text-decoration: line-through;
 	}
 	.col-actions {
 		width: 1%;
@@ -354,11 +459,15 @@
 		.row-btn { visibility: visible; }
 	}
 
+	/* The global margin reset strips a dialog's own margin:auto, which is what
+	   centres it, so it is put back here. */
 	.edit-dialog {
-		width: min(480px, calc(100vw - 32px));
-		max-height: calc(100vh - 64px);
+		margin: auto;
+		width: min(560px, calc(100vw - 16px));
+		max-width: none;
+		max-height: calc(100dvh - 16px);
 		overflow-y: auto;
-		padding: 20px;
+		padding: 14px 14px 16px;
 		border: 1px solid var(--border);
 		border-radius: 10px;
 		background: var(--bg);
@@ -370,13 +479,18 @@
 	.dialog-title {
 		font-size: 16px;
 		font-weight: 600;
-		margin-bottom: 16px;
+		margin-bottom: 10px;
 	}
-	.col-project a {
+	.col-project a,
+	.group-project {
 		color: inherit;
 		text-decoration: none;
 	}
-	.col-project a:hover {
+	.group-project {
+		display: none;
+	}
+	.col-project a:hover,
+	.group-project:hover {
 		color: var(--accent);
 	}
 	.badge {
@@ -407,6 +521,23 @@
 	   fraction of the width the word needs. The title attribute keeps it
 	   readable on long press and to a screen reader. */
 	@media (max-width: 600px) {
+		/* The nav already says where you are; the rows get the space. */
+		.toolbar {
+			display: none;
+		}
+		/* The priority is the row's tint instead of a column of its own, and
+		   delete lives on the boards, so both columns go. */
+		.col-priority,
+		.col-actions {
+			display: none;
+		}
+		tr.pri-urgent {
+			background: color-mix(in srgb, var(--c-urgent) 24%, transparent);
+		}
+		tr.pri-high {
+			background: color-mix(in srgb, var(--c-high) 16%, transparent);
+		}
+
 		.th-full {
 			display: none;
 		}
@@ -421,6 +552,36 @@
 			height: 11px;
 			padding: 0;
 			background: var(--badge-color);
+		}
+
+		/* Every pixel goes to the title: tighter padding, the project under
+		   its group, and the timestamp columns left to the edit dialog. */
+		main {
+			padding: 12px 6px;
+		}
+		table {
+			min-width: 0;
+		}
+		thead th,
+		tbody td {
+			padding: 5px 4px;
+		}
+		.col-project,
+		.col-ts {
+			display: none;
+		}
+		.group-project {
+			display: block;
+		}
+		.col-group {
+			white-space: normal;
+			font-size: 12px;
+			line-height: 1.3;
+			min-width: 64px;
+		}
+		.col-due {
+			white-space: normal;
+			min-width: 0;
 		}
 	}
 </style>
