@@ -1,13 +1,5 @@
-import { env } from '$env/dynamic/private';
 import { error, redirect } from '@sveltejs/kit';
-import {
-	makeToken,
-	verifyToken,
-	isSameOrigin,
-	isSecureRequest,
-	cookieOpts,
-	COOKIE
-} from '$lib/server/auth.js';
+import { COOKIE, isSameOrigin, loginUrl, readAuth } from '$lib/server/auth.js';
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -16,27 +8,20 @@ export async function handle({ event, resolve }) {
 		throw error(403, 'Cross-site request forbidden');
 	}
 
-	event.locals.secureCookie = isSecureRequest(event.request);
+	// Logging in is the shared hackerfab login (auth.hackerfabiitb.org)
+	const auth = await readAuth(event.cookies.get(COOKIE));
+	event.locals.user = auth.kind === 'ok' ? auth.user : null;
 
-	const secret = env.SESSION_SECRET ?? '';
-	event.locals.user = verifyToken(secret, event.cookies.get(COOKIE));
-
-	if (event.url.pathname === '/login') return resolve(event);
-
-	if (!event.locals.user) {
-		const next = event.url.pathname === '/' ? '' : `?next=${encodeURIComponent(event.url.pathname)}`;
-		throw redirect(303, `/login${next}`);
+	if (event.url.pathname === '/login') {
+		// old links to this app's own login page
+		const home = new URL('/', event.url).toString();
+		throw redirect(303, auth.kind === 'ok' ? home : loginUrl(home, auth.kind === 'no-access'));
 	}
 
-	// Rolling session: refresh cookie on every request
-	const response = await resolve(event);
-	response.headers.append(
-		'set-cookie',
-		event.cookies.serialize(
-			COOKIE,
-			makeToken(secret, event.locals.user),
-			cookieOpts(event.locals.secureCookie)
-		)
-	);
-	return response;
+	if (!event.locals.user) {
+		if (event.url.pathname.startsWith('/api/')) throw error(401, 'Not logged in');
+		throw redirect(303, loginUrl(event.url.href, auth.kind === 'no-access'));
+	}
+
+	return resolve(event);
 }

@@ -67,14 +67,19 @@ reload waits while you are typing or have a popup open.
 
 ## Auth
 
-Everyone logs in with an email and password listed in the `USERS` environment
-variable. There is no sign-up and no password reset. To add or remove someone,
-edit `USERS` in Vercel and redeploy. Removing an email logs that person out on
-their next request.
+Since 2026-12-05, logging in is the shared hackerfab login at
+auth.hackerfabiitb.org (served by the finances app, repo hackerfabiitb/finances),
+the same account as finances and inventory. Accounts and their tracker access
+are managed there (`npm run users -- role <username> tracker member|none`).
 
-The session cookie holds the email, an expiry, and an HMAC of both, so no
-session state is kept on the server. Sessions last 90 days and the cookie is
-reissued on every request.
+It sets `hf_auth` on `.hackerfabiitb.org`, an ES256-signed token valid for 12
+hours (renewed quietly by the login for 30 days). `hooks.server.js` verifies it
+with the login's public key and requires `roles.tracker`; without it, visitors
+go to `https://auth.hackerfabiitb.org/login?next=<this page>`. `/logout` goes to
+the login's logout, which ends the session in every app.
+
+For local dev, run the finances app too (`npm run preview` there, on :8787) and
+set `HF_AUTH_ORIGIN=http://localhost:8787`: cookies ignore the port.
 
 ## Configuration
 
@@ -85,8 +90,8 @@ Variables; locally they go in `.env`.
 | --- | --- |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Upstash database REST credentials |
 | `REDIS_PREFIX` | Optional key prefix, default `tracker:` |
-| `USERS` | JSON object of email → password |
-| `SESSION_SECRET` | Signs cookies. Changing it logs everyone out |
+| `HF_AUTH_PUBLIC_JWK` | Optional: the shared login's public key (else fetched from it) |
+| `HF_AUTH_ORIGIN` | Optional: another login server (local dev) |
 
 ## Running locally
 
@@ -134,7 +139,7 @@ Download one now and then. The Redis database is the only other copy.
 | `/` | Every task across all groups, sortable, with a hide-done toggle |
 | `/board/[groupId]` | One group's board, columns per project, rows per priority |
 | `/add` | Quick-add form for a single task |
-| `/login`, `/logout` | Session |
+| `/logout` | Ends the session (via the shared login) |
 | `GET /api/data` | The whole tree |
 | `PUT /api/data` | Undo/redo: `{ groups, expected }`; 409 if the tree is no longer `expected` |
 | `GET /api/backup` | The whole tree as a file download |

@@ -1,32 +1,17 @@
 import { env } from '$env/dynamic/private';
-import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
-export const SESSION_DAYS = 90;
-export const COOKIE = 'session';
+// Logins come from the shared hackerfab login at auth.hackerfabiitb.org (served by
+// the finances app; accounts are managed with `npm run users` there). It sets
+// `hf_auth` on .hackerfabiitb.org: an ES256 JWT naming the user (`sub`, `name`)
+// and their role in each app (`roles.tracker`: "member", or absent for no access).
+// This app only verifies it, with the auth host's public key: HF_AUTH_PUBLIC_JWK,
+// or else fetched from its /.well-known/jwks.json.
 
-/**
- * Vercel always serves HTTPS, but `npm run dev` is plain HTTP, and a Secure
- * cookie is silently dropped over HTTP -- which makes a successful login look
- * like it did nothing.
- */
-export function isSecureRequest(request) {
-	const forwarded = request.headers.get('x-forwarded-proto');
-	if (forwarded) return forwarded.split(',')[0].trim() === 'https';
+export const COOKIE = 'hf_auth';
+const ISSUER = 'https://auth.hackerfabiitb.org';
 
-	const origin = request.headers.get('origin');
-	if (origin) return origin.startsWith('https:');
-
-	return false;
-}
-
-export function cookieOpts(secure) {
-	return {
-		path: '/',
-		httpOnly: true,
-		sameSite: 'strict',
-		secure,
-		maxAge: SESSION_DAYS * 86_400
-	};
+export function authOrigin() {
+	return env.HF_AUTH_ORIGIN || 'https://auth.hackerfabiitb.org';
 }
 
 /**
@@ -45,65 +30,74 @@ export function isSameOrigin(request) {
 	}
 }
 
-// USERS is a JSON object of email -> password, e.g.
-//   USERS={"alice@example.com":"hunter2","bob@example.com":"swordfish"}
-// Emails are matched case-insensitively.
-let _users = null;
-function users() {
-	if (!_users) {
-		_users = new Map();
-		try {
-			for (const [email, password] of Object.entries(JSON.parse(env.USERS ?? '{}'))) {
-				_users.set(email.trim().toLowerCase(), String(password));
-			}
-		} catch {
-			console.error('USERS is not valid JSON; nobody can log in');
-		}
+/** @type {Map<string, Promise<CryptoKey>>} kid -> key */
+const keys = new Map();
+let fetchedAt = 0;
+
+async function loadKeys() {
+	keys.clear();
+	let jwks;
+	if (env.HF_AUTH_PUBLIC_JWK) {
+		jwks = [JSON.parse(env.HF_AUTH_PUBLIC_JWK)];
+	} else {
+		const res = await fetch(new URL('/.well-known/jwks.json', authOrigin()));
+		if (!res.ok) throw new Error(`jwks: ${res.status}`);
+		jwks = (await res.json()).keys ?? [];
 	}
-	return _users;
+	for (const jwk of jwks) {
+		const { kty, crv, x, y } = jwk;
+		keys.set(
+			jwk.kid ?? '',
+			crypto.subtle.importKey('jwk', { kty, crv, x, y }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])
+		);
+	}
+	fetchedAt = Date.now();
 }
 
-// Hashing both sides first gives equal-length buffers, so the compare stays
-// constant-time whatever the password lengths.
-function digest(s) {
-	return createHash('sha256').update(String(s)).digest();
+async function keyFor(kid) {
+	// An unknown key id (a rotated key): look again, at most once a minute
+	if (!keys.size || (!keys.has(kid) && Date.now() - fetchedAt > 60_000)) await loadKeys();
+	return keys.get(kid) ?? (keys.size === 1 && env.HF_AUTH_PUBLIC_JWK ? [...keys.values()][0] : undefined);
 }
 
-/** Returns the normalised email if the credentials match, else null. */
-export function checkLogin(email, password) {
-	const key = String(email ?? '').trim().toLowerCase();
-	const expected = users().get(key);
-	// Compare against something even for unknown emails, so response time
-	// does not reveal which emails exist.
-	const match = timingSafeEqual(digest(password ?? ''), digest(expected ?? '\0no-such-user'));
-	return match && expected !== undefined ? key : null;
-}
-
-function sign(secret, payload) {
-	return createHmac('sha256', secret).update(payload).digest('hex');
-}
-
-export function makeToken(secret, email) {
-	const expiry = Date.now() + SESSION_DAYS * 86_400_000;
-	const payload = `${encodeURIComponent(email)}|${expiry}`;
-	return `${payload}|${sign(secret, payload)}`;
-}
+const b64url = (s) => Buffer.from(s, 'base64url');
 
 /**
- * Returns the session's email, or null. A user removed from USERS is logged
- * out on their next request, even with an unexpired cookie.
+ * What the hf_auth cookie says:
+ *   { kind: 'none' }                  no valid login
+ *   { kind: 'no-access', user }       logged in, but no tracker role
+ *   { kind: 'ok', user, name }
  */
-export function verifyToken(secret, token) {
-	const [user, expiry, mac] = (token ?? '').split('|');
-	if (!user || !expiry || !mac || !secret) return null;
-	const expected = sign(secret, `${user}|${expiry}`);
-	if (mac.length !== expected.length) return null;
+export async function readAuth(token) {
 	try {
-		if (!timingSafeEqual(Buffer.from(mac, 'hex'), Buffer.from(expected, 'hex'))) return null;
-	} catch {
-		return null;
+		const [h, p, s] = String(token ?? '').split('.');
+		if (!h || !p || !s) return { kind: 'none' };
+		const header = JSON.parse(b64url(h).toString('utf8'));
+		if (header.alg !== 'ES256') return { kind: 'none' };
+		const key = await keyFor(header.kid ?? '');
+		if (!key) return { kind: 'none' };
+		const ok = await crypto.subtle.verify(
+			{ name: 'ECDSA', hash: 'SHA-256' },
+			await key,
+			b64url(s),
+			new TextEncoder().encode(`${h}.${p}`)
+		);
+		if (!ok) return { kind: 'none' };
+		const claims = JSON.parse(b64url(p).toString('utf8'));
+		const now = Date.now() / 1000;
+		if (claims.iss !== ISSUER || typeof claims.sub !== 'string' || !(claims.exp > now)) return { kind: 'none' };
+		if (claims.roles?.tracker !== 'member') return { kind: 'no-access', user: claims.sub };
+		return { kind: 'ok', user: claims.sub, name: typeof claims.name === 'string' ? claims.name : claims.sub };
+	} catch (err) {
+		console.error('hf_auth check failed:', err instanceof Error ? err.message : err);
+		return { kind: 'none' };
 	}
-	if (Number(expiry) <= Date.now()) return null;
-	const email = decodeURIComponent(user);
-	return users().has(email) ? email : null;
+}
+
+/** The shared login page, coming back to `returnTo` (a full URL) afterwards. */
+export function loginUrl(returnTo, noAccess = false) {
+	const url = new URL('/login', authOrigin());
+	url.searchParams.set('next', returnTo);
+	if (noAccess) url.searchParams.set('error', 'no-access');
+	return url.toString();
 }
