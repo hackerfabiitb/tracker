@@ -546,17 +546,13 @@
 		.toolbar {
 			display: none;
 		}
-		/* The priority is the row's tint instead of a column of its own, and
-		   delete lives on the boards, so both columns go. */
-		.col-priority,
+		/* Delete lives on the boards. The priority stays as a coloured square
+		   (below), since the row tint means "assigned to me". */
 		.col-actions {
 			display: none;
 		}
-		tr.pri-urgent {
-			background: color-mix(in srgb, var(--c-urgent) 24%, transparent);
-		}
-		tr.pri-high {
-			background: color-mix(in srgb, var(--c-high) 16%, transparent);
+		.col-priority {
+			padding-right: 0;
 		}
 
 		.th-full {
