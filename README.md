@@ -16,7 +16,8 @@ kanban-style board split by priority.
 ```
 group            e.g. "Lithography" -- id is a slug of the name, used in board URLs
   └── project    e.g. "Mask aligner" -- id is a UUID
-        └── task title, priority, due, notifyAt, createdAt, completed, notes
+        └── task title, priority, due, notifyAt, createdAt, completed, notes,
+                 assignees (login usernames), createdBy
 ```
 
 Every group has a project named MISC, where a task lands when its group is
@@ -34,6 +35,29 @@ The whole tree is one JSON document in Redis under `tracker:data`, with a
 counter in `tracker:version`. Every write is a compare-and-set against that
 counter (a small Lua script in `src/lib/server/store.js`), so two people saving
 at the same moment never overwrite each other. The loser retries on fresh data.
+
+## Assignees
+
+A task's `assignees` are usernames from the shared login. The picker lists
+everyone with a tracker role, which the tracker asks the login for at
+`auth.hackerfabiitb.org/session/people?app=tracker` (with the visitor's own
+token; cached 5 minutes). Anyone can add anyone; only the admins in
+`TRACKER_ADMINS` (default `jaibellare`) can take someone off a task. The server
+checks that on every write, undo included (403 otherwise). Deleting a task is
+still open to all.
+
+A task can also go to a group of people, stored as `@name`: `@all` (everyone
+with tracker access) or a group listed in `src/lib/server/teams.js`. The
+table highlights rows assigned to you, directly or through a group.
+
+## History
+
+Every save also pushes an entry onto the Redis list `tracker:log` (newest
+first, capped at 20,000), in the same Lua script as the save itself.
+`src/lib/server/changes.js` diffs the tree before and after, so an edit stores
+only the fields it changed (before and after) and an add or delete stores the
+whole task. An entry is a few hundred bytes. The History page (`/history`)
+reads it.
 
 ## How state flows
 
@@ -92,6 +116,7 @@ Variables; locally they go in `.env`.
 | `REDIS_PREFIX` | Optional key prefix, default `tracker:` |
 | `HF_AUTH_PUBLIC_JWK` | Optional: the shared login's public key (else fetched from it) |
 | `HF_AUTH_ORIGIN` | Optional: another login server (local dev) |
+| `TRACKER_ADMINS` | Optional: comma-separated usernames who may unassign people, default `jaibellare` |
 
 ## Running locally
 
@@ -139,6 +164,8 @@ Download one now and then. The Redis database is the only other copy.
 | `/` | Every task across all groups, sortable, with a hide-done toggle |
 | `/board/[groupId]` | One group's board, columns per project, rows per priority |
 | `/add` | Quick-add form for a single task |
+| `/history` | Every change, newest first |
+| `GET /api/history` | The change log: `?offset=&limit=` (max 500) |
 | `/logout` | Ends the session (via the shared login) |
 | `GET /api/data` | The whole tree |
 | `PUT /api/data` | Undo/redo: `{ groups, expected }`; 409 if the tree is no longer `expected` |

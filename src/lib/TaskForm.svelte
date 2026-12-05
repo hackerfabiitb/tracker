@@ -1,6 +1,6 @@
 <script>
 	import { base } from '$app/paths';
-	import { appState } from '$lib/data-store.svelte.js';
+	import { appState, personName } from '$lib/data-store.svelte.js';
 	import { formatTS } from '$lib/datetime.js';
 	import DateTimeField from '$lib/DateTimeField.svelte';
 	import { checkpoint } from '$lib/history.svelte.js';
@@ -40,6 +40,19 @@
 	// In the stored form: ISO, a bare YYYY-MM-DD when no time was picked, or null.
 	let due = $state(task?.due ?? null);
 	let notifyAt = $state(task?.notifyAt ?? null);
+	let assignees = $state([...(task?.assignees ?? [])]);
+	// Anyone may add people; only an admin takes off someone already saved on
+	// the task (the server enforces it too). Names added in this form can go.
+	const saved = new Set(task?.assignees ?? []);
+	const canRemove = (u) => appState.admin || !saved.has(u);
+	const unassigned = $derived(appState.people.filter((p) => !assignees.includes(p.username)));
+	const freeTeams = $derived(Object.keys(appState.teams).filter((t) => !assignees.includes('@' + t)));
+
+	function addAssignee(e) {
+		const u = e.currentTarget.value;
+		e.currentTarget.value = '';
+		if (u && !assignees.includes(u)) assignees.push(u);
+	}
 	let flash = $state('');
 	let saving = $state(false);
 	let form = $state(null);
@@ -89,7 +102,8 @@
 			priority,
 			notes,
 			due,
-			notifyAt
+			notifyAt,
+			assignees: [...assignees]
 		};
 	}
 
@@ -123,6 +137,7 @@
 		title = '';
 		notes = '';
 		due = notifyAt = null;
+		assignees = [];
 		flash = 'Added!';
 		setTimeout(() => (flash = ''), 1500);
 		onDone(created);
@@ -241,6 +256,45 @@
 					{/each}
 				</div>
 			{/if}
+		</div>
+
+		<div class="row">
+			<span class="label">For</span>
+			<div class="chips">
+				{#each assignees as u (u)}
+					<span class="chip selected person" class:team={u.startsWith('@')}>
+						{personName(u)}
+						{#if canRemove(u)}
+							<button
+								type="button"
+								class="unassign"
+								aria-label="Take {personName(u)} off this task"
+								onclick={() => (assignees = assignees.filter((x) => x !== u))}>×</button
+							>
+						{/if}
+					</span>
+				{/each}
+				{#if appState.me && !assignees.includes(appState.me)}
+					<button type="button" class="chip" onclick={() => assignees.push(appState.me)}>+ me</button>
+				{/if}
+				{#if unassigned.length || freeTeams.length}
+					<select class="chip add-person" onchange={addAssignee} aria-label="Assign someone">
+						<option value="">+ person</option>
+						{#if freeTeams.length}
+							<optgroup label="Groups">
+								{#each freeTeams as t (t)}
+									<option value="@{t}">{t} ({appState.teams[t].length})</option>
+								{/each}
+							</optgroup>
+						{/if}
+						<optgroup label="People">
+							{#each unassigned as p (p.username)}
+								<option value={p.username}>{p.name}</option>
+							{/each}
+						</optgroup>
+					</select>
+				{/if}
+			</div>
 		</div>
 
 		<div class="row">
@@ -364,6 +418,31 @@
 		border-color: var(--accent);
 		color: var(--text);
 		background: color-mix(in srgb, var(--accent) 18%, transparent);
+	}
+
+	.person {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+	}
+	.team {
+		font-weight: 600;
+	}
+	.unassign {
+		background: none;
+		border: none;
+		padding: 0 0 0 2px;
+		font: inherit;
+		color: var(--muted);
+		cursor: pointer;
+		line-height: 1;
+	}
+	.unassign:hover {
+		color: var(--c-urgent);
+	}
+	.add-person {
+		appearance: none;
+		max-width: 10em;
 	}
 
 	.priority-row {

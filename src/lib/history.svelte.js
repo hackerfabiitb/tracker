@@ -64,11 +64,16 @@ function restore(groups, label, expected) {
 			})
 		)
 		.then(async (res) => {
-			if (res.status === 409) {
+			// 409: someone else changed things meanwhile. 403: the undo would take
+			// someone off a task, which only an admin may do.
+			if (res.status === 409 || res.status === 403) {
 				const fresh = await (await fetch(`${base}/api/data`, { cache: 'no-store' })).json();
 				appState.groups = fresh.groups;
 				clearHistory();
-				history.toast = 'Someone else changed things meanwhile, so that was not undone';
+				history.toast =
+					res.status === 409
+						? 'Someone else changed things meanwhile, so that was not undone'
+						: 'That would take someone off a task, which only an admin can do';
 				setTimeout(() => (history.toast = ''), 4000);
 			} else if (!res.ok) history.toast = 'Undo could not be saved';
 		})

@@ -11,6 +11,10 @@
 	// Initialize store from SSR data on first load
 	appState.groups = data.groups;
 	appState.settings = data.settings;
+	appState.people = data.people;
+	appState.teams = data.teams;
+	appState.me = data.me;
+	appState.admin = data.admin;
 
 	// Others edit the same data, and a long-open tab goes stale: reload the
 	// tree every 5 minutes, and
@@ -148,6 +152,7 @@
 		<button class="nav-btn" onclick={() => { addingGroup = true; newGroupName = ''; }}>+ group</button>
 	{/if}
 	<span class="spacer"></span>
+	<a href="{base}/history" class="nav-btn" class:active={page.url.pathname === `${base}/history`}>history</a>
 	<a href="{base}/add" class="nav-add">+ Add</a>
 	<a href="{base}/api/backup" class="nav-btn" download>⬇ backup</a>
 	<a href="{base}/logout" class="nav-btn">logout</a>

@@ -1,6 +1,6 @@
 <script>
 	import { base } from '$app/paths';
-	import { appState } from '$lib/data-store.svelte.js';
+	import { appState, isMine, personName } from '$lib/data-store.svelte.js';
 	import { formatDue, formatTS, dueTime, isOverdue } from '$lib/datetime.js';
 	import { checkpoint } from '$lib/history.svelte.js';
 	import TaskForm from '$lib/TaskForm.svelte';
@@ -26,7 +26,8 @@
 		for (const g of appState.groups) {
 			for (const p of g.projects) {
 				for (const t of p.tasks) {
-					tasks.push({ ...t, projectId: p.id, projectName: p.name, groupId: g.id, groupName: g.name });
+					const people = (t.assignees ?? []).map(personName).join(', ');
+					tasks.push({ ...t, projectId: p.id, projectName: p.name, groupId: g.id, groupName: g.name, people, mine: isMine(t) });
 				}
 			}
 		}
@@ -49,6 +50,8 @@
 			else if (sortCol === 'priority') cmp = priorityRank(a) - priorityRank(b);
 			else if (sortCol === 'project') cmp = a.projectName.localeCompare(b.projectName);
 			else if (sortCol === 'group') cmp = a.groupName.localeCompare(b.groupName);
+			// Unassigned rows last either way up
+			else if (sortCol === 'people') cmp = !a.people - !b.people || a.people.localeCompare(b.people);
 			else if (sortCol === 'due') cmp = byTime(timeOf(a.due), timeOf(b.due));
 			else if (sortCol === 'notifyAt') cmp = byTime(timeOf(a.notifyAt), timeOf(b.notifyAt));
 			else if (sortCol === 'createdAt')
@@ -75,7 +78,8 @@
 			const m = fuzzyMatch(query, [
 				['title', task.title, 1],
 				['group', task.groupName, 0.8],
-				['project', task.projectName, 0.8]
+				['project', task.projectName, 0.8],
+				['people', task.people, 0.8]
 			]);
 			if (m) rows.push({ task, hits: m.hits, score: m.score });
 		}
@@ -223,6 +227,7 @@
 					>
 					<th class="col-project sortable" onclick={() => setSort('project')}>Project{arrow('project')}</th>
 					<th class="col-title sortable" onclick={() => setSort('title')}>Title{arrow('title')}</th>
+					<th class="col-people sortable" onclick={() => setSort('people')}>For{arrow('people')}</th>
 					<th class="col-ts sortable" onclick={() => setSort('notifyAt')}>Notify{arrow('notifyAt')}</th>
 					<th class="col-ts">Completed</th>
 					<th class="col-ts sortable" onclick={() => setSort('createdAt')}>Created{arrow('createdAt')}</th>
@@ -234,6 +239,7 @@
 					<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
 					<tr
 						class:done={!!task.completed}
+						class:mine={task.mine}
 						class="pri-{task.completed ? 'done' : task.priority}"
 						tabindex="0"
 						onclick={(e) => onRowClick(e, task.id)}
@@ -270,6 +276,7 @@
 							<a href="{base}/board/{task.groupId}">{@render hl(task.projectName, hits.project)}</a>
 						</td>
 						<td class="col-title">{@render hl(task.title, hits.title)}</td>
+						<td class="col-people">{@render hl(task.people, hits.people)}</td>
 						<td class="col-ts">{formatTS(task.notifyAt)}</td>
 						<td class="col-ts">{formatTS(task.completed)}</td>
 						<td class="col-ts">{formatTS(task.createdAt)}</td>
@@ -381,6 +388,16 @@
 	tbody tr:hover {
 		background: var(--surface);
 	}
+	/* Assigned to whoever is looking: an accent bar down the left, and a tint */
+	tr.mine:not(.done) {
+		background: color-mix(in srgb, var(--accent) 9%, transparent);
+	}
+	tr.mine td:first-child {
+		box-shadow: inset 3px 0 var(--accent);
+	}
+	tr.mine .col-people {
+		color: var(--text);
+	}
 	tbody tr:focus-visible {
 		outline: 1px solid var(--accent);
 		outline-offset: -1px;
@@ -423,6 +440,10 @@
 	}
 	.col-title {
 		width: auto;
+	}
+	.col-people {
+		font-size: 12px;
+		min-width: 70px;
 	}
 	.col-due,
 	.col-ts {
