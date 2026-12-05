@@ -233,6 +233,21 @@
     });
   }
 
+  // ── Deleting a project, after asking ────────────────────────
+  // Not offered for MISC: every group keeps one (the server re-adds it).
+  const isMisc = (p) => p.name.trim().toLowerCase() === "misc";
+
+  function deleteProject(project) {
+    const n = project.tasks.length;
+    const what = n ? ` and its ${n} task${n === 1 ? "" : "s"}` : "";
+    if (!confirm(`Delete project "${project.name}"${what}? Ctrl+Z undoes it.`)) return;
+    const idx = group.projects.findIndex((p) => p.id === project.id);
+    if (idx === -1) return;
+    checkpoint();
+    group.projects.splice(idx, 1);
+    fetch(`${base}/api/projects/${project.id}`, { method: "DELETE" });
+  }
+
   // ── Renaming a project from its column header ───────────────
   let nameFocusVal = "";
 
@@ -439,6 +454,14 @@
             onblur={(e) => saveProjectName(e, project.id)}
             onkeydown={onNameKey}
           />
+          {#if !isMisc(project)}
+            <button
+              class="project-del"
+              title="Delete project"
+              aria-label="Delete project {project.name}"
+              onclick={() => deleteProject(project)}>×</button
+            >
+          {/if}
         </div>
       {/each}
       <div class="col-head ghost-head">
@@ -717,8 +740,28 @@
   .col-head.drop-after {
     box-shadow: inset -3px 0 0 var(--accent);
   }
-  .col-head:hover .project-grip {
+  .col-head:hover .project-grip,
+  .col-head:hover .project-del {
     visibility: visible;
+  }
+  .project-del {
+    visibility: hidden;
+    flex-shrink: 0;
+    background: none;
+    border: none;
+    cursor: pointer;
+    color: var(--muted);
+    font-size: 15px;
+    line-height: 1;
+    padding: 0 2px;
+  }
+  .project-del:hover {
+    color: var(--c-urgent);
+  }
+  @media (hover: none) {
+    .project-del {
+      visibility: visible;
+    }
   }
   /* Desktop only: there is no drag and drop on touch screens. */
   @media (hover: none) {
